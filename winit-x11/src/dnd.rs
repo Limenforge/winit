@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use winit_core::data_transfer::{DataTransfer, DataTransferId, TransferType, TypeHint, TypedData};
 use winit_core::event_loop::AsyncRequestSerial;
+use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{self, ConnectionExt};
 
 use crate::atoms::AtomName::None as DndNone;
@@ -138,11 +139,66 @@ impl Default for DragState {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct DragTracker {
+    // If `None`, no drag operation is in progress.
+    state: Option<DragState>,
+}
+
+impl DragTracker {
+    pub fn state(&self) -> Option<&DragState> {
+        self.state.as_ref()
+    }
+
+    pub fn state_mut(&mut self) -> Option<&mut DragState> {
+        self.state.as_mut()
+    }
+
+    pub fn find_type_by_hint(&self, hint: TypeHint) -> Option<&SelectionType> {
+        self.state.as_ref()?.types.iter().find(|haystack| haystack.hint() == Some(hint))
+    }
+
+    pub fn init_state(
+        &mut self,
+        version: c_long,
+        source_window: xproto::Window,
+        target_window: xproto::Window,
+        types: Arc<[SelectionType]>,
+    ) -> &DragState {
+        self.state.insert(DragState {
+            version,
+            types,
+            source_window,
+            target_window,
+            ..Default::default()
+        })
+    }
+
+    pub fn resolve_drop(
+        &self,
+        drop_source_window: xproto::Window,
+    ) -> Option<(xproto::Window, DataTransferId, c_long)> {
+        let state = self.state.as_ref()?;
+        let source_window =
+            if drop_source_window != 0 { drop_source_window } else { state.source_window };
+        Some((source_window, state.transfer_id, state.version))
+    }
+
+    pub fn reset(&mut self) {
+        self.state = None;
+    }
+
+    pub fn reset_if_matches(&mut self, transfer_id: DataTransferId) {
+        if self.state.as_ref().is_some_and(|state| state.transfer_id == transfer_id) {
+            self.state = None;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Dnd {
     xconn: Arc<XConnection>,
-    // If `None`, no drag operation is in progress.
-    state: Option<DragState>,
+    tracker: DragTracker,
 }
 
 #[derive(Debug)]
@@ -237,19 +293,19 @@ impl DataTransfer for Selection {
 
 impl Dnd {
     pub fn new(xconn: Arc<XConnection>) -> Self {
-        Dnd { xconn, state: None }
+        Dnd { xconn, tracker: DragTracker::default() }
     }
 
     pub fn state(&self) -> Option<&DragState> {
-        self.state.as_ref()
+        self.tracker.state()
     }
 
     pub fn state_mut(&mut self) -> Option<&mut DragState> {
-        self.state.as_mut()
+        self.tracker.state_mut()
     }
 
     pub fn find_type_by_hint(&self, hint: TypeHint) -> Option<&SelectionType> {
-        self.state.as_ref()?.types.iter().find(|haystack| haystack.hint() == Some(hint))
+        self.tracker.find_type_by_hint(hint)
     }
 
     pub fn init_state(
@@ -259,13 +315,22 @@ impl Dnd {
         target_window: xproto::Window,
         types: Arc<[SelectionType]>,
     ) -> &DragState {
-        self.state.get_or_insert(DragState {
-            version,
-            types,
-            source_window,
-            target_window,
-            ..Default::default()
-        })
+        self.tracker.init_state(version, source_window, target_window, types)
+    }
+
+    pub fn resolve_drop(
+        &self,
+        drop_source_window: xproto::Window,
+    ) -> Option<(xproto::Window, DataTransferId, c_long)> {
+        self.tracker.resolve_drop(drop_source_window)
+    }
+
+    pub fn reset(&mut self) {
+        self.tracker.reset();
+    }
+
+    pub fn reset_if_matches(&mut self, transfer_id: DataTransferId) {
+        self.tracker.reset_if_matches(transfer_id);
     }
 
     pub unsafe fn send_finished(
@@ -274,7 +339,7 @@ impl Dnd {
         target_window: xproto::Window,
     ) -> Result<(), X11Error> {
         let atoms = self.xconn.atoms();
-        let Some(state) = &self.state else {
+        let Some(state) = self.tracker.state() else {
             return Err(X11Error::UnexpectedNull(
                 "Drag-and-drop state was not initialized (called `send_finished` before XdndEnter",
             ));
@@ -290,6 +355,7 @@ impl Dnd {
                 [this_window, accepted, action as _, 0, 0],
             )?
             .ignore_error();
+        self.xconn.xcb_connection().flush()?;
 
         Ok(())
     }
@@ -318,7 +384,10 @@ impl Dnd {
             // TODO: We store the converted selection back to `XdndSelection`. We should store to
             // some new place so that `XdndSelection` remains untouched.
             .convert_selection(window, atoms[XdndSelection], new_type, atoms[XdndSelection], time)
-            .expect_then_ignore_error("Failed to send XdndSelection event")
+            .expect_then_ignore_error("Failed to send XdndSelection event");
+        if let Err(err) = self.xconn.xcb_connection().flush() {
+            tracing::warn!("Failed to flush XdndSelection request: {err}");
+        }
     }
 
     pub unsafe fn send_status(
@@ -341,6 +410,7 @@ impl Dnd {
                 [this_window, accepted, 0, 0, action as _],
             )?
             .ignore_error();
+        self.xconn.xcb_connection().flush()?;
 
         Ok(())
     }
@@ -355,5 +425,78 @@ impl Dnd {
         let bytes = self.xconn.get_property(window, atoms[XdndSelection], type_atom)?;
 
         Ok(SelectionReader { type_, data: bytes })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_type(atom: xproto::Atom, hint: Option<TypeHint>) -> SelectionType {
+        SelectionType { hint, atom }
+    }
+
+    #[test]
+    fn init_state_replaces_stale_drag_state_for_distinct_source_window() {
+        let mut tracker = DragTracker::default();
+        let first_types: Arc<[SelectionType]> =
+            vec![test_type(101, Some(TypeHint::UriList))].into();
+        let first_id = tracker.init_state(5, 0x600001, 0x200004, first_types).transfer_id;
+        {
+            let state = tracker.state_mut().expect("first drag state should exist");
+            state.accepted = true;
+            state.finished = Some((0x200004, 0x600001));
+            state
+                .pending_fetch_types
+                .push_back((AsyncRequestSerial::get(), test_type(101, Some(TypeHint::UriList))));
+        }
+
+        let second_types: Arc<[SelectionType]> =
+            vec![test_type(202, Some(TypeHint::Plaintext))].into();
+        let second = tracker.init_state(4, 0x600002, 0x200009, second_types);
+        assert_ne!(second.transfer_id, first_id);
+        assert_eq!(second.version, 4);
+        assert_eq!(second.source_window, 0x600002);
+        assert_eq!(second.target_window, 0x200009);
+        assert!(!second.accepted);
+        assert_eq!(second.finished, None);
+        assert!(second.pending_fetch_types.is_empty());
+        assert_eq!(second.types.len(), 1);
+        assert_eq!(second.types[0].atom(), 202);
+        assert_eq!(tracker.find_type_by_hint(TypeHint::UriList), None);
+        assert_eq!(
+            tracker.find_type_by_hint(TypeHint::Plaintext).map(SelectionType::atom),
+            Some(202)
+        );
+    }
+
+    #[test]
+    fn reset_and_reset_if_matches_clear_completed_or_left_drag() {
+        let mut tracker = DragTracker::default();
+        let first_id = tracker.init_state(5, 0x600001, 0x200004, Vec::new().into()).transfer_id;
+
+        tracker.reset();
+        assert!(tracker.state().is_none());
+
+        let second_id = tracker.init_state(5, 0x600002, 0x200004, Vec::new().into()).transfer_id;
+        assert_ne!(second_id, first_id);
+
+        // Stale transfer_id must not clear a newer active drag.
+        tracker.reset_if_matches(first_id);
+        assert_eq!(tracker.state().map(|s| s.transfer_id), Some(second_id));
+
+        // Matching transfer_id clears the active drag.
+        tracker.reset_if_matches(second_id);
+        assert!(tracker.state().is_none());
+    }
+
+    #[test]
+    fn resolve_drop_prefers_event_source_window_and_falls_back_to_entered_source() {
+        let mut tracker = DragTracker::default();
+        assert_eq!(tracker.resolve_drop(0x600002), None);
+
+        let id = tracker.init_state(5, 0x600001, 0x200004, Vec::new().into()).transfer_id;
+        assert_eq!(tracker.resolve_drop(0x600002), Some((0x600002, id, 5)));
+        assert_eq!(tracker.resolve_drop(0), Some((0x600001, id, 5)));
     }
 }

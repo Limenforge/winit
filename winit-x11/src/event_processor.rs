@@ -519,15 +519,23 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndDrop] as c_ulong {
+            let drop_source_window = xev.data.get_long(0) as xproto::Window;
+            let drop_timestamp = xev.data.get_long(2) as xproto::Timestamp;
+
             let (source_window, transfer_id) = {
                 let dnd = self.target.dnd.borrow();
-                let Some(state) = dnd.state() else {
+                let Some((source_window, transfer_id, version)) =
+                    dnd.resolve_drop(drop_source_window)
+                else {
                     warn!("Received `XdndDrop` without `XdndEnter`");
                     return;
                 };
-                let source_window = state.source_window;
 
-                (source_window, state.transfer_id)
+                if version >= 1 && drop_timestamp != 0 {
+                    self.target.xconn.set_timestamp(drop_timestamp);
+                }
+
+                (source_window, transfer_id)
             };
 
             app.window_event(
@@ -548,30 +556,54 @@ impl EventProcessor {
 
             let mut dnd = self.target.dnd.borrow_mut();
 
-            if let Some(state) =
-                dnd.state_mut().filter(|state| !state.pending_fetch_types.is_empty())
-            {
+            if let Some(state) = dnd.state_mut().filter(|state| {
+                state.transfer_id == transfer_id && !state.pending_fetch_types.is_empty()
+            }) {
                 state.finished = Some((window, source_window));
-            } else {
+            } else if dnd.state().is_some_and(|state| state.transfer_id == transfer_id) {
                 unsafe {
                     dnd.send_finished(window, source_window)
                         .expect("Failed to send `XdndFinished` message.");
                 }
+                dnd.reset();
             }
 
             return;
         }
 
         if xev.message_type == atoms[XdndLeave] as c_ulong {
-            let dnd = self.target.dnd.borrow();
-            let Some(state) = dnd.state() else {
-                return;
+            let transfer_id = {
+                let dnd = self.target.dnd.borrow();
+                let Some(state) = dnd.state() else {
+                    return;
+                };
+                state.transfer_id
             };
-            app.window_event(
-                &self.target,
-                window_id,
-                WindowEvent::DragLeft { id: state.transfer_id },
-            );
+            app.window_event(&self.target, window_id, WindowEvent::DragLeft { id: transfer_id });
+            self.target.dnd.borrow_mut().reset_if_matches(transfer_id);
+        }
+    }
+
+    fn advance_or_finish_dnd_transfer(&self) {
+        let mut dnd = self.target.dnd.borrow_mut();
+
+        // If we have another fetch pending, request it from the drag source window
+        if let Some((window, type_)) = dnd.state().and_then(|state| {
+            state
+                .pending_fetch_types
+                .front()
+                .cloned()
+                .map(|(_, type_)| (state.target_window, type_))
+        }) {
+            dnd.convert_selection(window, self.target.xconn.timestamp(), type_.atom());
+        } else if let Some((this_window, target_window)) =
+            dnd.state().and_then(|state| state.finished)
+        {
+            unsafe {
+                dnd.send_finished(this_window, target_window)
+                    .expect("Failed to send `XdndFinished` message.");
+            }
+            dnd.reset();
         }
     }
 
@@ -585,7 +617,7 @@ impl EventProcessor {
 
         // For now, winit only supports selections for drag-and-drop. This should be changed
         // when clipboard support is implemented.
-        if xev.property != atoms[XdndSelection] as c_ulong {
+        if xev.selection != atoms[XdndSelection] as c_ulong {
             return;
         }
 
@@ -597,6 +629,16 @@ impl EventProcessor {
             let Some((serial, type_)) = state.pending_fetch_types.pop_front() else {
                 return;
             };
+
+            if xev.property != atoms[XdndSelection] as c_ulong {
+                warn!(
+                    "Received `SelectionNotify` for `XdndSelection` without expected property \
+                     (property={})",
+                    xev.property
+                );
+                self.advance_or_finish_dnd_transfer();
+                return;
+            }
 
             // Annoyingly, `xproto::Atom` and `x11_dl::Atom` are different on 64-bit
             // but the same on 32-bit, so just casting to `u32` will cause "casting
@@ -641,6 +683,7 @@ impl EventProcessor {
             Ok(value) => Arc::new(value),
             Err(err) => {
                 warn!("Failed to read selection: {err}");
+                self.advance_or_finish_dnd_transfer();
                 return;
             },
         };
@@ -653,25 +696,7 @@ impl EventProcessor {
             WindowEvent::DataTransferReceived { id: transfer_id, serial, value },
         );
 
-        let dnd = self.target.dnd.borrow();
-
-        // If we have another fetch pending, request it from the drag source window
-        if let Some((window, type_)) = dnd.state().and_then(|state| {
-            state
-                .pending_fetch_types
-                .front()
-                .cloned()
-                .map(|(_, type_)| (state.target_window, type_))
-        }) {
-            dnd.convert_selection(window, self.target.xconn.timestamp(), type_.atom());
-        } else if let Some((this_window, target_window)) =
-            dnd.state().and_then(|state| state.finished)
-        {
-            unsafe {
-                dnd.send_finished(this_window, target_window)
-                    .expect("Failed to send `XdndFinished` message.");
-            }
-        }
+        self.advance_or_finish_dnd_transfer();
     }
 
     fn configure_notify(&self, xev: &XConfigureEvent, app: &mut dyn ApplicationHandler) {

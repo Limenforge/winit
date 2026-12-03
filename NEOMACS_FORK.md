@@ -166,3 +166,28 @@ owned authenticated Xvfb and finite process/memory scopes in Neomacs. A
 standalone callback-parking model proves only that model's mechanics; it is
 not evaluator liveness, pending-reply cancellation, nonlocal Flow, or GUI
 compatibility evidence. Quote only finished named test logs for validation.
+
+## X11 XDND drag-state lifecycle
+
+`Dnd::init_state` previously used `Option::get_or_insert`, and neither
+`XdndFinished` nor `XdndLeave` cleared `Dnd`'s active `DragState`. After a
+first drag-and-drop operation, any subsequent drag from a different X11 source
+window kept the first drag's stale `source_window`, `target_window`, `types`,
+and `transfer_id`, causing `XdndFinished` to be sent to the old source window
+instead of the active drag source.
+
+`Dnd::init_state` now replaces any prior `DragState` on `XdndEnter`, `XdndDrop`
+prefers the drop event's `data[0]` source window and records non-zero v1+
+timestamps before `DragDropped`, `XdndLeave` drops the `RefCell` borrow before
+dispatching `DragLeft` and clears the matching state afterward, and `XdndDrop`
+/ `SelectionNotify` clear drag state after sending `XdndFinished` (including on
+selection-read failure or refused conversion). `send_status`, `send_finished`,
+and `convert_selection` flush the XCB connection immediately.
+
+Verification:
+
+```sh
+cargo nextest run -p winit-x11
+cargo fmt -p winit-x11 -- --check
+cargo clippy -p winit-x11 --all-targets
+```
