@@ -80,6 +80,9 @@ pub struct WinitState {
     /// Currently handled seats.
     pub seats: HashMap<ObjectId, WinitSeatState>,
 
+    /// Order of keyboard focus-enter events observed by this event loop.
+    pub keyboard_focus_order: u64,
+
     /// Currently present cursor surfaces.
     pub pointer_surfaces: HashMap<ObjectId, Arc<ThemedPointer<WinitPointerData>>>,
 
@@ -219,6 +222,7 @@ impl WinitState {
             dnd_state: Default::default(),
 
             seats,
+            keyboard_focus_order: 0,
             text_input_state: TextInputState::new(globals, queue_handle).ok(),
 
             relative_pointer: RelativePointerState::new(globals, queue_handle).ok(),

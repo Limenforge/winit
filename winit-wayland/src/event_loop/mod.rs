@@ -979,7 +979,9 @@ impl RootActiveEventLoop for ActiveEventLoop {
                 .focused_seats()
                 .find_map(|seat_id| {
                     // HACK: How do we get the correct seat for pointers here?
-                    state.seats.get(seat_id).filter(|seat| seat.data_device().is_some())
+                    state.seats.get(seat_id).filter(|seat| {
+                        seat.data_device().is_some() && seat.pointer_data().is_some()
+                    })
                 })
                 .ok_or(NotSupportedError::new(NO_POINTER_CAP_ERROR_MSG))?;
             let data_device =
@@ -1030,14 +1032,21 @@ impl std::error::Error for UnknownDataTransfer {}
 impl ActiveEventLoop {
     pub(crate) fn clipboard_offer(&self) -> Option<ClipboardOffer> {
         let state = self.state.borrow();
-        let seat = state.seats.values().filter(|seat| seat.has_keyboard_focus()).max_by(
-            |a, b| match (a.latest_serial(), b.latest_serial()) {
-                (Some(a), Some(b)) => (a.wrapping_sub(b) as i32).cmp(&0),
-                (a, b) => a.cmp(&b),
-            },
-        )?;
+        let windows = state.windows.borrow();
+        let (_, seat) = state
+            .seats
+            .values()
+            .filter_map(|seat| {
+                let (window_id, order) = seat.keyboard_focus()?;
+                // The surface can be torn down before its keyboard Leave arrives.
+                windows.contains_key(&window_id).then_some((order, seat))
+            })
+            .max_by_key(|(order, _)| *order)?;
         let device = seat.data_device()?;
         let selection = device.inner().data::<DataDeviceData>()?.selection_offer()?;
+        if !selection.inner().is_alive() {
+            return None;
+        }
         Some(ClipboardOffer {
             connection: self.handle.connection.clone(),
             offer: selection.inner().clone(),

@@ -55,6 +55,9 @@ pub use self::popup::Popup;
 pub use self::window::Window;
 
 /// A clipboard selection offered to Winit's data device on the focused seat.
+///
+/// This is an ephemeral snapshot. A new selection, loss of keyboard focus, or
+/// removal of the seat can invalidate the offer even while this value exists.
 #[derive(Debug)]
 pub struct ClipboardOffer {
     /// Connection carrying the offer.
@@ -70,7 +73,7 @@ pub trait ActiveEventLoopExtWayland {
     /// True if the [`ActiveEventLoop`] uses Wayland.
     fn is_wayland(&self) -> bool;
 
-    /// Snapshot the focused seat's clipboard offer for transfer by the caller.
+    /// Snapshot the clipboard offer of the most recently keyboard-focused seat.
     ///
     /// Dispatching a new selection or losing keyboard focus can invalidate the offer.
     fn clipboard_offer(&self) -> Option<ClipboardOffer>;

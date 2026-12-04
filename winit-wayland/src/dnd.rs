@@ -696,9 +696,6 @@ impl DataDeviceHandler for WinitState {
         if let Some(drag) = data.drag_offer() {
             drag.destroy();
         }
-        if let Some(selection) = data.selection_offer() {
-            selection.destroy();
-        }
     }
 
     fn motion(
@@ -750,7 +747,7 @@ impl DataDeviceHandler for WinitState {
     }
 
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
-        // We don't handle selections right now.
+        // SCTK tracks clipboard selection offers independently of drag state.
     }
 
     fn drop_performed(
@@ -796,9 +793,6 @@ impl DataDeviceHandler for WinitState {
 
         if let Some(drag) = data.drag_offer() {
             drag.destroy();
-        }
-        if let Some(selection) = data.selection_offer() {
-            selection.destroy();
         }
     }
 }
