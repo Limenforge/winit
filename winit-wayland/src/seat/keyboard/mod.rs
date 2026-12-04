@@ -368,6 +368,10 @@ impl KeyboardData {
     pub fn new(seat: WlSeat) -> Self {
         Self { window_id: Default::default(), seat }
     }
+
+    pub(super) fn has_focus(&self) -> bool {
+        self.window_id.lock().unwrap().is_some()
+    }
 }
 
 fn key_input(

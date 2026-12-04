@@ -95,6 +95,13 @@ impl WinitSeatState {
         self.latest_input_serial.get()
     }
 
+    pub(crate) fn has_keyboard_focus(&self) -> bool {
+        self.keyboard_state
+            .as_ref()
+            .and_then(|state| state.keyboard.data::<KeyboardData>())
+            .is_some_and(KeyboardData::has_focus)
+    }
+
     pub(crate) fn data_device(&self) -> Option<&DataDevice> {
         self.data_device.as_ref()
     }

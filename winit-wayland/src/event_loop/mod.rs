@@ -16,6 +16,7 @@ use calloop::ping::Ping;
 use dpi::LogicalSize;
 use rustix::event::{PollFd, PollFlags};
 use rustix::pipe::{self, PipeFlags};
+use sctk::data_device_manager::data_device::DataDeviceData;
 use sctk::data_device_manager::{ReadPipe, data_offer};
 use sctk::reexports::calloop_wayland_source::WaylandSource;
 use sctk::reexports::client::{Connection, QueueHandle, globals};
@@ -40,7 +41,7 @@ use winit_core::window::{Theme, WindowType};
 
 use crate::dnd::{MimeData, dnd_action_winit_to_wl};
 use crate::types::cursor::WaylandCustomCursor;
-use crate::{DragSource, MimeType, image_to_buffer, make_data_transfer_id};
+use crate::{ClipboardOffer, DragSource, MimeType, image_to_buffer, make_data_transfer_id};
 
 mod proxy;
 pub mod sink;
@@ -1027,6 +1028,23 @@ impl fmt::Display for UnknownDataTransfer {
 impl std::error::Error for UnknownDataTransfer {}
 
 impl ActiveEventLoop {
+    pub(crate) fn clipboard_offer(&self) -> Option<ClipboardOffer> {
+        let state = self.state.borrow();
+        let seat = state.seats.values().filter(|seat| seat.has_keyboard_focus()).max_by(
+            |a, b| match (a.latest_serial(), b.latest_serial()) {
+                (Some(a), Some(b)) => (a.wrapping_sub(b) as i32).cmp(&0),
+                (a, b) => a.cmp(&b),
+            },
+        )?;
+        let device = seat.data_device()?;
+        let selection = device.inner().data::<DataDeviceData>()?.selection_offer()?;
+        Some(ClipboardOffer {
+            connection: self.handle.connection.clone(),
+            offer: selection.inner().clone(),
+            mime_types: selection.with_mime_types(|types| types.to_vec()),
+        })
+    }
+
     fn clear_exit(&self) {
         self.exit.set(None)
     }
